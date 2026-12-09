@@ -3,25 +3,24 @@
 Reads a batch of grid mazes and prints, per maze, the fewest 4-directional
 steps from S to E, or -1 when E is unreachable.
 
-Method: bit-parallel bidirectional breadth-first search.  Each maze is
-packed into one Python int (one bit per cell, padded with a wall border);
-a whole BFS layer expands with a few big-int shifts and ANDs, which run
-in C.  The smaller frontier expands each round, so a walled-off pocket
-dies in a few layers instead of flooding the open side.  On corridor-like
-mazes (perfect mazes, serpentines, spirals) the frontier stays at a
-handful of cells while the layer count runs to thousands, and there a
-per-cell bidirectional BFS is cheaper per layer than shifting a
-14,000-bit int; the solver measures the frontier over the first
-expansions and hands the search state to the cell search when the
-frontier is small and flat — as early as expansion 8 for pure corridors.
+Method: bit-parallel bidirectional breadth-first search with a corridor
+fast lane.  Each maze is packed into one Python int (one bit per cell,
+padded with a wall border); a whole BFS layer expands with a few big-int
+shifts and ANDs, which run in C.  Before searching, a SWAR degree census
+on the packed int (a density pre-gate, then degree statistics over the
+middle rows) classifies the maze: corridor-dominated mazes (perfect
+mazes, serpentines, spirals) seed a per-cell bidirectional BFS directly
+and skip the bit phase, while bushy mazes run the bit search from both
+ends, always expanding the smaller frontier, and convert to a plain
+unidirectional bit BFS from the deeper side after 16 expansions,
+expanding two layers per iteration against a shrinking available-mask.
 The cell search keeps one signed distance array (positive from S,
-negative from E), so each neighbour costs a single lookup, and a
-one-cell frontier walks straight corridor runs inline with four lookups
-per step, dropping back to a full branch scan at any junction or
-meeting.  On bushy mazes it converts to a plain unidirectional bit BFS
-from the deeper side after 16 expansions, expanding two layers per
-iteration against a shrinking available-mask and dropping the
-bidirectional bookkeeping.
+negative from E) plus a seen bytearray, so each neighbour costs a
+single lookup.  A one-cell frontier steps per-cell first; once a
+straight run proves long it jumps the rest of the run in one C-speed
+find (wall, side opening, first visited cell) plus a slice fill,
+stopping exactly at the first branch cell, meeting, or own-visited
+cell, and dropping back to a full branch scan at any junction.
 """
 
 import os
@@ -96,7 +95,162 @@ def build_grid(rows, rows_n, cols_n):
     return grid
 
 
-def cell_search(grid, width, sd, frontier_a, frontier_b, depth_a, depth_b):
+def _jump(g, sd, seen, u, step_dir, W, depth, sign):
+    """Jump along a straight corridor run from u in direction step_dir.
+
+    The run ends at the first wall or the first cell with a side opening
+    (a branch cell, included as the landing cell).  A C-speed find on
+    the seen bytearray locates the first visited cell in the run: none
+    = fill the whole run by slice; other-side sign = meeting; own sign
+    = stop just before it.  (The other side's seed can sit in the
+    middle of a run, so a landing-cell check alone would be wrong.)
+    Returns (new_u, new_depth, meeting_distance_or_None, progressed).
+    """
+    perp = W if step_dir in (-1, 1) else 1
+    if g[u - perp] or g[u + perp]:
+        # u itself is a branch cell: the general step must scan it.
+        return u, depth, None, False
+    if step_dir == 1:
+        row_end = (u // W + 1) * W
+        end = g.find(0, u + 1, row_end) - 1
+        a = g.find(1, u + 1 - W, end - W + 1)
+        if a >= 0 and a + W < end:
+            end = a + W
+        b = g.find(1, u + 1 + W, end + W + 1)
+        if b >= 0 and b - W < end:
+            end = b - W
+        if end <= u:
+            return u, depth, None, False
+        nz = seen.find(1, u + 1, end + 1)
+        if nz < 0:
+            cnt = end - u
+            if sign > 0:
+                sd[u + 1:end + 1] = range(depth + 2, depth + 2 + cnt)
+            else:
+                sd[u + 1:end + 1] = range(-depth - 2, -depth - 2 - cnt, -1)
+            seen[u + 1:end + 1] = b"\x01" * cnt
+            return end, depth + cnt, None, True
+        d = sd[nz]
+        if d * sign < 0:
+            other = -d - 1 if sign > 0 else d - 1
+            return u, depth, depth + (nz - u) + other, True
+        if nz == u + 1:
+            return u, depth, None, False
+        cnt = nz - 1 - u
+        if sign > 0:
+            sd[u + 1:nz] = range(depth + 2, depth + 2 + cnt)
+        else:
+            sd[u + 1:nz] = range(-depth - 2, -depth - 2 - cnt, -1)
+        seen[u + 1:nz] = b"\x01" * cnt
+        return nz - 1, depth + cnt, None, True
+    if step_dir == -1:
+        row_base = (u // W) * W
+        end = g.rfind(0, row_base, u) + 1
+        a = g.rfind(1, end - W, u - W)
+        if a >= 0 and a + W > end:
+            end = a + W
+        b = g.rfind(1, end + W, u + W)
+        if b >= 0 and b - W > end:
+            end = b - W
+        if end >= u:
+            return u, depth, None, False
+        nz = seen.rfind(1, end, u)
+        if nz < 0:
+            cnt = u - end
+            if sign > 0:
+                sd[end:u] = range(depth + 1 + cnt, depth + 1, -1)
+            else:
+                sd[end:u] = range(-depth - 1 - cnt, -depth - 1)
+            seen[end:u] = b"\x01" * cnt
+            return end, depth + cnt, None, True
+        d = sd[nz]
+        if d * sign < 0:
+            other = -d - 1 if sign > 0 else d - 1
+            return u, depth, depth + (u - nz) + other, True
+        if nz == u - 1:
+            return u, depth, None, False
+        cnt = u - nz - 1
+        if sign > 0:
+            sd[nz + 1:u] = range(depth + 1 + cnt, depth + 1, -1)
+        else:
+            sd[nz + 1:u] = range(-depth - 1 - cnt, -depth - 1)
+        seen[nz + 1:u] = b"\x01" * cnt
+        return nz + 1, depth + cnt, None, True
+    # vertical: column slices (C-speed copies of ~R bytes)
+    c = u % W
+    r = u // W
+    col = g[c::W]
+    scol = seen[c::W]
+    if step_dir == W:
+        end_r = col.find(0, r + 1) - 1
+        a = g[c - 1::W].find(1, r + 1, end_r + 1)
+        if 0 <= a < end_r:
+            end_r = a
+        b = g[c + 1::W].find(1, r + 1, end_r + 1)
+        if 0 <= b < end_r:
+            end_r = b
+        if end_r <= r:
+            return u, depth, None, False
+        nz = scol.find(1, r + 1, end_r + 1)
+        end = end_r * W + c
+        if nz < 0:
+            cnt = end_r - r
+            if sign > 0:
+                sd[u + W:end + 1:W] = range(depth + 2, depth + 2 + cnt)
+            else:
+                sd[u + W:end + 1:W] = range(-depth - 2, -depth - 2 - cnt, -1)
+            seen[u + W:end + 1:W] = b"\x01" * cnt
+            return end, depth + cnt, None, True
+        d = sd[nz * W + c]
+        if d * sign < 0:
+            other = -d - 1 if sign > 0 else d - 1
+            return u, depth, depth + (nz - r) + other, True
+        if nz == r + 1:
+            return u, depth, None, False
+        cnt = nz - 1 - r
+        land = (nz - 1) * W + c
+        if sign > 0:
+            sd[u + W:land + 1:W] = range(depth + 2, depth + 2 + cnt)
+        else:
+            sd[u + W:land + 1:W] = range(-depth - 2, -depth - 2 - cnt, -1)
+        seen[u + W:land + 1:W] = b"\x01" * cnt
+        return land, depth + cnt, None, True
+    end_r = col.rfind(0, 0, r) + 1
+    a = g[c - 1::W].rfind(1, end_r, r)
+    if a > end_r:
+        end_r = a
+    b = g[c + 1::W].rfind(1, end_r, r)
+    if b > end_r:
+        end_r = b
+    if end_r >= r:
+        return u, depth, None, False
+    nz = scol.rfind(1, end_r, r)
+    end = end_r * W + c
+    if nz < 0:
+        cnt = r - end_r
+        if sign > 0:
+            sd[end:u:W] = range(depth + 1 + cnt, depth + 1, -1)
+        else:
+            sd[end:u:W] = range(-depth - 1 - cnt, -depth - 1)
+        seen[end:u:W] = b"\x01" * cnt
+        return end, depth + cnt, None, True
+    d = sd[nz * W + c]
+    if d * sign < 0:
+        other = -d - 1 if sign > 0 else d - 1
+        return u, depth, depth + (r - nz) + other, True
+    if nz == r - 1:
+        return u, depth, None, False
+    cnt = r - nz - 1
+    land = (nz + 1) * W + c
+    if sign > 0:
+        sd[land:u:W] = range(depth + 1 + cnt, depth + 1, -1)
+    else:
+        sd[land:u:W] = range(-depth - 1 - cnt, -depth - 1)
+    seen[land:u:W] = b"\x01" * cnt
+    return land, depth + cnt, None, True
+
+
+def cell_search(grid, width, sd, seen, frontier_a, frontier_b, depth_a, depth_b):
     """Bidirectional per-cell BFS from a seeded state.  Returns the exact
     shortest distance, or -1 when either frontier dies out.
 
@@ -158,13 +312,16 @@ def cell_search(grid, width, sd, frontier_a, frontier_b, depth_a, depth_b):
                         break
                     depth_a += 1
                     sd[nxt_u] = depth_a + 1
+                    seen[nxt_u] = 1
                     u = nxt_u
                     steps += 1
-                    # straight-run fast path: keep going while the cell
-                    # ahead is open and unseen and both side cells are
-                    # walls (a side opening would be a branch).
+                    # Short runs step per-cell (jump finds cost more
+                    # than a few steps); after 3 straight steps the
+                    # run is long enough to jump the rest in one
+                    # C-speed find + slice fill.
                     perp = W if step_dir in (-1, 1) else 1
-                    while steps < 512:
+                    pre = 0
+                    while pre < 3:
                         v = u + step_dir
                         if not g[v]:
                             break
@@ -177,8 +334,16 @@ def cell_search(grid, width, sd, frontier_a, frontier_b, depth_a, depth_b):
                             break
                         depth_a += 1
                         sd[v] = depth_a + 1
+                        seen[v] = 1
                         u = v
                         steps += 1
+                        pre += 1
+                    if pre == 3:
+                        d0 = depth_a
+                        u, depth_a, meet, prog = _jump(g, sd, seen, u, step_dir, W, depth_a, 1)
+                        if meet is not None:
+                            return meet
+                        steps += depth_a - d0
                 frontier_a = [u] if branches else []
                 if not frontier_a:
                     break
@@ -196,6 +361,7 @@ def cell_search(grid, width, sd, frontier_a, frontier_b, depth_a, depth_b):
                     d = sd[v]
                     if d == 0:
                         sd[v] = mark
+                        seen[v] = 1
                         append(v)
                     elif d < 0:
                         return depth_a + (-d - 1)
@@ -204,6 +370,7 @@ def cell_search(grid, width, sd, frontier_a, frontier_b, depth_a, depth_b):
                     d = sd[v]
                     if d == 0:
                         sd[v] = mark
+                        seen[v] = 1
                         append(v)
                     elif d < 0:
                         return depth_a + (-d - 1)
@@ -212,6 +379,7 @@ def cell_search(grid, width, sd, frontier_a, frontier_b, depth_a, depth_b):
                     d = sd[v]
                     if d == 0:
                         sd[v] = mark
+                        seen[v] = 1
                         append(v)
                     elif d < 0:
                         return depth_a + (-d - 1)
@@ -220,6 +388,7 @@ def cell_search(grid, width, sd, frontier_a, frontier_b, depth_a, depth_b):
                     d = sd[v]
                     if d == 0:
                         sd[v] = mark
+                        seen[v] = 1
                         append(v)
                     elif d < 0:
                         return depth_a + (-d - 1)
@@ -273,10 +442,12 @@ def cell_search(grid, width, sd, frontier_a, frontier_b, depth_a, depth_b):
                         break
                     depth_b += 1
                     sd[nxt_u] = -(depth_b + 1)
+                    seen[nxt_u] = 1
                     u = nxt_u
                     steps += 1
                     perp = W if step_dir in (-1, 1) else 1
-                    while steps < 512:
+                    pre = 0
+                    while pre < 3:
                         v = u + step_dir
                         if not g[v]:
                             break
@@ -289,8 +460,16 @@ def cell_search(grid, width, sd, frontier_a, frontier_b, depth_a, depth_b):
                             break
                         depth_b += 1
                         sd[v] = -(depth_b + 1)
+                        seen[v] = 1
                         u = v
                         steps += 1
+                        pre += 1
+                    if pre == 3:
+                        d0 = depth_b
+                        u, depth_b, meet, prog = _jump(g, sd, seen, u, step_dir, W, depth_b, -1)
+                        if meet is not None:
+                            return meet
+                        steps += depth_b - d0
                 frontier_b = [u] if branches else []
                 if not frontier_b:
                     break
@@ -307,6 +486,7 @@ def cell_search(grid, width, sd, frontier_a, frontier_b, depth_a, depth_b):
                     d = sd[v]
                     if d == 0:
                         sd[v] = mark
+                        seen[v] = 1
                         append(v)
                     elif d > 0:
                         return depth_b + (d - 1)
@@ -315,6 +495,7 @@ def cell_search(grid, width, sd, frontier_a, frontier_b, depth_a, depth_b):
                     d = sd[v]
                     if d == 0:
                         sd[v] = mark
+                        seen[v] = 1
                         append(v)
                     elif d > 0:
                         return depth_b + (d - 1)
@@ -323,6 +504,7 @@ def cell_search(grid, width, sd, frontier_a, frontier_b, depth_a, depth_b):
                     d = sd[v]
                     if d == 0:
                         sd[v] = mark
+                        seen[v] = 1
                         append(v)
                     elif d > 0:
                         return depth_b + (d - 1)
@@ -331,6 +513,7 @@ def cell_search(grid, width, sd, frontier_a, frontier_b, depth_a, depth_b):
                     d = sd[v]
                     if d == 0:
                         sd[v] = mark
+                        seen[v] = 1
                         append(v)
                     elif d > 0:
                         return depth_b + (d - 1)
@@ -345,6 +528,7 @@ def hand_over_to_cells(rows, rows_n, cols_n, nbits, hist_a, hist_b, depth_a, dep
     grid = build_grid(rows, rows_n, cols_n)
     width = cols_n + 2
     sd = [0] * ((rows_n + 2) * width)
+    seen = bytearray((rows_n + 2) * width)
     frontier_a = []
     frontier_b = []
     for level, layer in enumerate(hist_a):
@@ -354,6 +538,7 @@ def hand_over_to_cells(rows, rows_n, cols_n, nbits, hist_a, hist_b, depth_a, dep
             low = layer & -layer
             cell = nbits - low.bit_length()
             sd[cell] = mark
+            seen[cell] = 1
             if last:
                 frontier_a.append(cell)
             layer ^= low
@@ -364,13 +549,51 @@ def hand_over_to_cells(rows, rows_n, cols_n, nbits, hist_a, hist_b, depth_a, dep
             low = layer & -layer
             cell = nbits - low.bit_length()
             sd[cell] = mark
+            seen[cell] = 1
             if last:
                 frontier_b.append(cell)
             layer ^= low
-    return cell_search(grid, width, sd, frontier_a, frontier_b, depth_a, depth_b)
+    return cell_search(grid, width, sd, seen, frontier_a, frontier_b, depth_a, depth_b)
+
+
+def _is_corridor_maze(o, W, nbits):
+    """True when >=85% of open cells have degree <= 2.  A density
+    pre-gate skips bushy mazes (corridor mazes are about half wall,
+    so density above 3/4 cannot be corridor-dominated), and the
+    degree statistics run on the middle half of the rows only: the
+    corridor/bushy gap is wide (observed fractions 0.93+ vs 0.57-),
+    so a sampled estimate decides safely at half the cost."""
+    if o.bit_count() * 4 > nbits * 3:
+        return False
+    rows_total = nbits // W
+    r1 = rows_total // 4
+    r2 = rows_total - r1
+    sub = (o >> (nbits - r2 * W)) & ((1 << ((r2 - r1) * W)) - 1)
+    open_count = sub.bit_count()
+    if not open_count:
+        return False
+    a1 = (sub << 1) & sub
+    a2 = (sub >> 1) & sub
+    a3 = (sub << W) & sub
+    a4 = (sub >> W) & sub
+    deg3 = ((a1 & a2) & (a3 | a4)) | ((a3 & a4) & (a1 | a2))
+    return (open_count - deg3.bit_count()) * 20 >= open_count * 17
 
 
 def solve_maze(open_bits, width, start_bit, exit_bit, rows, rows_n, cols_n, nbits):
+    if nbits >= 6000 and _is_corridor_maze(open_bits, width, nbits):
+        # Pure corridor maze: seed the cell search directly and skip
+        # the bit phase plus hand-over extraction entirely.
+        grid = build_grid(rows, rows_n, cols_n)
+        sd = [0] * ((rows_n + 2) * width)
+        s_pos = nbits - start_bit.bit_length()
+        e_pos = nbits - exit_bit.bit_length()
+        sd[s_pos] = 1
+        sd[e_pos] = -1
+        seen = bytearray((rows_n + 2) * width)
+        seen[s_pos] = 1
+        seen[e_pos] = 1
+        return cell_search(grid, width, sd, seen, [s_pos], [e_pos], 0, 0)
     visited_a = start_bit
     visited_b = exit_bit
     avail_a = open_bits & ~start_bit
