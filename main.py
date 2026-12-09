@@ -1,26 +1,29 @@
-"""64-Maze Blitz solver.
+"""Solver for the 64-Maze Blitz batch task.
 
-Reads a batch of grid mazes and prints, per maze, the fewest 4-directional
-steps from S to E, or -1 when E is unreachable.
+Input is a batch of grid mazes; for each maze the program prints the
+length of the shortest 4-directional path from S to E, or -1 when no
+path exists.
 
-Method: bit-parallel bidirectional breadth-first search with a corridor
-fast lane.  Each maze is packed into one Python int (one bit per cell,
-padded with a wall border); a whole BFS layer expands with a few big-int
-shifts and ANDs, which run in C.  Before searching, a SWAR degree census
-on the packed int (a density pre-gate, then degree statistics over the
-middle rows) classifies the maze: corridor-dominated mazes (perfect
-mazes, serpentines, spirals) seed a per-cell bidirectional BFS directly
-and skip the bit phase, while bushy mazes run the bit search from both
-ends, always expanding the smaller frontier, and convert to a plain
-unidirectional bit BFS from the deeper side after 16 expansions,
-expanding two layers per iteration against a shrinking available-mask.
-The cell search keeps one signed distance array (positive from S,
-negative from E) plus a seen bytearray, so each neighbour costs a
-single lookup.  A one-cell frontier steps per-cell first; once a
-straight run proves long it jumps the rest of the run in one C-speed
-find (wall, side opening, first visited cell) plus a slice fill,
-stopping exactly at the first branch cell, meeting, or own-visited
-cell, and dropping back to a full branch scan at any junction.
+Two engines share the work.  The bit engine packs a maze into a single
+Python int (one bit per cell, wall-padded) and expands a whole BFS
+layer with a handful of big-int shifts and ANDs executed in C; it runs
+from both ends, always expanding the smaller frontier, and after 16
+expansions it converts to a unidirectional bit BFS from the deeper
+side, taking two layers per iteration against a shrinking
+available-mask.  The cell engine is a per-cell bidirectional BFS over
+a signed distance array (positive distances from S, negative from E)
+with a parallel seen bytearray, so every neighbour costs one lookup.
+
+A SWAR degree census on the packed int chooses the engine up front:
+a density pre-gate rejects bushy mazes, and degree statistics over
+the middle rows then detect corridor-dominated mazes (perfect mazes,
+serpentines, spirals), which seed the cell engine directly and skip
+the bit phase.  Inside the cell engine, a one-cell frontier walks
+per-cell for the first steps of a corridor; once a straight run
+proves long, the walk jumps the remainder of the run with one
+C-speed find (next wall, first side opening, first visited cell)
+and a slice fill of the distance array, stopping exactly at the
+first branch cell, meeting, or own-visited cell.
 """
 
 import os
@@ -691,8 +694,11 @@ def solve_maze(open_bits, width, start_bit, exit_bit, rows, rows_n, cols_n, nbit
 
 
 def solve_batch(data):
+    # Parse the whole batch first, then solve maze by maze; the
+    # answers keep input order, one per line.
     records = parse_batch(data)
-    answers = [solve_maze(*record) for record in records]
+    solve = solve_maze
+    answers = [solve(*record) for record in records]
     return ("\n".join(map(str, answers)) + "\n").encode()
 
 
