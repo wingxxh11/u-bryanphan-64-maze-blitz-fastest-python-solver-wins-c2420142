@@ -14,7 +14,7 @@ bidirectional BFS is cheaper per layer than shifting a 14,000-bit int;
 the solver measures the frontier over the first 16 expansions and hands
 the search state to the cell search when the frontier is small and flat.
 On bushy mazes it converts to a plain unidirectional bit BFS from the
-deeper side after 24 expansions, dropping the bidirectional bookkeeping.
+deeper side after 16 expansions, dropping the bidirectional bookkeeping.
 """
 
 import os
@@ -314,7 +314,6 @@ def solve_maze(open_bits, width, start_bit, exit_bit, rows, rows_n, cols_n, nbit
     expansions = 0
     cells_first = 0    # frontier cells over expansions 1-8
     cells_second = 0   # frontier cells over expansions 9-16
-    cells_recent = 0   # frontier cells over expansions 17-24
     # A bit layer costs in proportion to the int's digit count; a cell
     # layer costs in proportion to the frontier size.  The break-even
     # frontier grows with the maze, hence the scaled threshold.
@@ -363,15 +362,12 @@ def solve_maze(open_bits, width, start_bit, exit_bit, rows, rows_n, cols_n, nbit
                         and cells_second <= 3 * cells_first):
                     return hand_over_to_cells(
                         rows, rows_n, cols_n, nbits, hist_a, hist_b, depth_a, depth_b)
-        elif expansions <= 24:
-            cells_recent += cells
-            if expansions == 24:
-                if count_a + count_b < threshold and cells_recent < threshold * 8:
-                    return hand_over_to_cells(
-                        rows, rows_n, cols_n, nbits, hist_a, hist_b, depth_a, depth_b)
                 # Bushy maze: finish as a plain unidirectional bit BFS
                 # from the deeper side, without the per-layer bit_count
-                # and meeting checks.
+                # and meeting checks.  Converting at 16 rather than 24
+                # measured faster overall: the bidirectional phase has
+                # already caught the shallow pockets by then, and the
+                # saved bookkeeping outweighs the rare deep pocket.
                 if depth_a >= depth_b:
                     visited, frontier, depth, target = visited_a, frontier_a, depth_a, exit_bit
                 else:
