@@ -1,78 +1,86 @@
 import os
 import sys
 
-_T = bytes(49 if i in (46, 83, 69) else 48 for i in range(256))
+_TR = bytes.maketrans(b'#.SE', b'0111')
 
 
-def _solve_small(rows, R, C):
+def _tiny(rows, R, C):
     w = C + 2
-    joined = b"00".join(rows)
-    border = b"0" * w
-    bits = b"".join((border, b"0", joined, b"0", border))
-    F = int(bits.translate(_T)[::-1], 2)
-    so = joined.find(b"S"); eo = joined.find(b"E")
-    s_bit = 1 << ((so // w + 1) * w + so % w + 1)
-    e_bit = 1 << ((eo // w + 1) * w + eo % w + 1)
-    avail = F & ~s_bit
-    f = s_bit
+    zr = b'0' * w
+    parts = [zr]
+    si = ei = -1
+    for r in range(R):
+        row = rows[r]
+        if si < 0:
+            c = row.find(b'S')
+            if c >= 0:
+                si = (r + 1) * w + c + 1
+        if ei < 0:
+            c = row.find(b'E')
+            if c >= 0:
+                ei = (r + 1) * w + c + 1
+        parts.append(b'0' + row.translate(_TR) + b'0')
+    parts.append(zr)
+    board = int(b''.join(parts)[::-1], 2)
+    sb = 1 << si
+    eb = 1 << ei
+    avail = board ^ sb
+    f = sb
     d = 0
     while f:
-        if f & e_bit:
+        if f & eb:
             return d
-        nxt = ((f << 1) | (f >> 1) | (f << w) | (f >> w)) & avail
-        avail ^= nxt
+        f = ((f << 1) | (f >> 1) | (f << w) | (f >> w)) & avail
+        avail ^= f
         d += 1
-        f = nxt
     return -1
 
 
-def _solve(data):
-    toks = data.split()
-    total = int(toks[0])
-    idx = 1
-    big = False
-    for _ in range(total):
-        R = int(toks[idx]); C = int(toks[idx + 1]); idx += 2 + R
-        if R * C >= 900:
-            big = True
-            break
-    if not big:
-        # Every maze is tiny: skip the engine compile entirely.
-        idx = 1
-        out = []
-        for _ in range(total):
-            R = int(toks[idx]); C = int(toks[idx + 1]); idx += 2
-            rows = toks[idx:idx + R]; idx += R
-            out.append(_solve_small(rows, R, C))
-        return ("\n".join(map(str, out)) + "\n").encode()
-    from engine import solve_batch
-    return solve_batch(data, toks)
-
-
 def main():
-    if os.path.isdir("/input"):
-        names = sorted(n for n in os.listdir("/input") if os.path.isfile(os.path.join("/input", n)))
-        if names:
-            fd = os.open(os.path.join("/input", names[0]), os.O_RDONLY)
-            chunks = []
-            while True:
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            os.close(fd)
-            data = b"".join(chunks)
-            out = _solve(data)
-            os.makedirs("/output", exist_ok=True)
-            out_name = names[0][:-3] + ".out" if names[0].endswith(".in") else names[0] + ".out"
-            fd = os.open(os.path.join("/output", out_name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-            os.write(fd, out)
-            os.close(fd)
-            os._exit(0)
-    data = sys.stdin.buffer.read()
-    os.write(1, _solve(data))
+    out_path = None
+    data = None
+    try:
+        names = os.listdir('/input')
+    except OSError:
+        names = []
+    for nm in names:
+        if nm.endswith('.in'):
+            with open('/input/' + nm, 'rb') as fh:
+                data = fh.read()
+            out_path = '/output/' + nm[:-3] + '.out'
+            break
+    if data is None:
+        data = sys.stdin.buffer.read()
+    toks = data.split()
+    if not toks:
+        if out_path:
+            with open(out_path, 'wb'):
+                pass
+        os._exit(0)
+    T = int(toks[0])
+    sizes = []
+    i = 1
+    all_tiny = True
+    for _ in range(T):
+        R = int(toks[i])
+        C = int(toks[i + 1])
+        sizes.append((R, C, i + 2))
+        if R * C >= 900:
+            all_tiny = False
+        i += 2 + R
+    if all_tiny:
+        ans = [_tiny(toks[s:s + R], R, C) for (R, C, s) in sizes]
+    else:
+        from engine import solve_batch
+        ans = solve_batch(toks, sizes)
+    text = '\n'.join(map(str, ans)) + '\n'
+    if out_path:
+        with open(out_path, 'w') as fh:
+            fh.write(text)
+    else:
+        sys.stdout.write(text)
+        sys.stdout.flush()
     os._exit(0)
 
 
-if __name__ == "__main__":
-    main()
+main()
