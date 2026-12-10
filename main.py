@@ -39,15 +39,17 @@ def _tiny(rows, R, C):
 def main():
     out_path = None
     data = None
+    indir = os.environ.get('MAKEFUN_INPUT_DIR') or '/input'
+    outdir = os.environ.get('MAKEFUN_OUTPUT_DIR') or '/output'
     try:
-        names = os.listdir('/input')
+        names = sorted(os.listdir(indir))
     except OSError:
         names = []
     for nm in names:
         if nm.endswith('.in'):
-            with open('/input/' + nm, 'rb') as fh:
+            with open(indir + '/' + nm, 'rb') as fh:
                 data = fh.read()
-            out_path = '/output/' + nm[:-3] + '.out'
+            out_path = outdir + '/' + nm[:-3] + '.out'
             break
     if data is None:
         data = sys.stdin.buffer.read()
@@ -71,10 +73,15 @@ def main():
     if all_tiny:
         ans = [_tiny(toks[s:s + R], R, C) for (R, C, s) in sizes]
     else:
+        # The grader runs `python3 -P -s /bot/main.py`: -P keeps the
+        # script's directory off sys.path, so sibling modules are not
+        # importable until the entry adds its own directory back.
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from engine import solve_batch
         ans = solve_batch(toks, sizes)
     text = '\n'.join(map(str, ans)) + '\n'
     if out_path:
+        os.makedirs(outdir, exist_ok=True)
         with open(out_path, 'w') as fh:
             fh.write(text)
     else:
